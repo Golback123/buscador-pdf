@@ -8,8 +8,7 @@ from motor_busca import analisar_pdf, gerar_filtros_de_nome
 
 st.set_page_config(page_title="Buscador de Nomes em PDFs", layout="centered")
 st.title("Buscador de Nomes em PDFs")
-st.write("Digite o nome de quem você quer procurar, envie PDFs (ou um .zip com PDFs) e baixe o resumo ou os arquivos encontrados.")
-st.caption("Dica: em lotes grandes, envie por partes (ex.: por mês) para evitar excesso de memória. Resultados parciais exigem conferência visual no PDF.")
+st.write("Digite o nome de quem você quer procurar, envie os PDFs e baixe o resumo ou os arquivos encontrados.")
 
 if "uploader_key" not in st.session_state:
     st.session_state.uploader_key = 0
@@ -53,7 +52,6 @@ def _coletar_arquivos_para_analise(arquivos_enviados, pasta_trabalho: str) -> li
                     for membro in sorted(zf.namelist()):
                         if membro.endswith("/") or not membro.lower().endswith(".pdf"):
                             continue
-                        # Evita path traversal e ignora arquivos ocultos do macOS
                         membro_limpo = os.path.normpath(membro).lstrip("\\/")
                         if membro_limpo.startswith("..") or "__MACOSX" in membro_limpo:
                             continue
@@ -90,6 +88,13 @@ apenas_sim = st.checkbox("Mostrar apenas arquivos com ocorrência (Sim)", value=
 mostrar_sem_texto = st.checkbox("Avisar PDFs sem texto selecionável (imagem/scan)", value=True)
 incluir_trecho = st.checkbox("Incluir trecho curto da página no resumo", value=True)
 
+st.info(
+    "**Como enviar os arquivos:**\n"
+    "- Apenas arquivos **`.pdf`** ou **`.zip`** (com PDFs dentro) são aceitos.\n"
+    "- Se você arrastar uma pasta com arquivos **`.doc` / `.docx`**, o navegador vai marcá-los em vermelho como não permitidos — basta clicar no **`x`** deles ou enviar apenas os `.pdf`.\n"
+    "- Em lotes muito grandes, envie por partes (ex.: mês a mês) para evitar limite de memória."
+)
+
 arquivos_enviados = st.file_uploader(
     "Selecione os arquivos PDF ou um arquivo .zip com PDFs",
     type=["pdf", "zip"],
@@ -124,10 +129,14 @@ if iniciar_busca:
         barra = st.progress(0)
         status = st.empty()
 
+        termo_titulo = nome_alvo.strip() or extras.strip()
         linhas_resumo = [
-            f"RESUMO DE OCORRÊNCIAS - {nome_alvo.strip() or extras.strip()}",
+            f"RESUMO DE OCORRÊNCIAS - {termo_titulo}",
             "=" * 55,
         ]
+        ocorrencias_ui = []
+        outros_ui = []
+
         total_sim = 0
         total_forte = 0
         total_parcial = 0
@@ -151,7 +160,6 @@ if iniciar_busca:
                 for i, (rotulo_arquivo, caminho_pdf) in enumerate(itens_pdf, start=1):
                     status.text(f"Analisando {i}/{total}: {rotulo_arquivo}")
                     nome_base = os.path.basename(caminho_pdf)
-                    # Remove o prefixo de 4 dígitos para deixar o nome no ZIP mais limpo
                     nome_limpo_zip = nome_base.split("_", 1)[1] if "_" in nome_base else nome_base
 
                     info = analisar_pdf(caminho_pdf, termos_fortes, pares_parciais)
@@ -173,16 +181,27 @@ if iniciar_busca:
                         linhas_resumo.append(f"{i}° - {rotulo_status} -> {rotulo_arquivo}")
                         if incluir_trecho and info["trecho"]:
                             linhas_resumo.append(f"    Trecho: {info['trecho']}")
+
+                        ocorrencias_ui.append({
+                            "indice": i,
+                            "tipo": status_pdf,
+                            "arquivo": rotulo_arquivo,
+                            "paginas": pags_str,
+                            "trecho": info["trecho"] if incluir_trecho else "",
+                        })
                     elif status_pdf == "SemTexto":
                         total_sem_texto += 1
                         if mostrar_sem_texto:
                             linhas_resumo.append(f"{i}° - Sem texto (imagem/scan) -> {rotulo_arquivo}")
+                            outros_ui.append(f"#{i} · **Sem texto (imagem/scan)** — {rotulo_arquivo}")
                     elif status_pdf == "ErroLeitura":
                         total_erro += 1
                         if mostrar_sem_texto:
                             linhas_resumo.append(f"{i}° - Erro ao ler PDF -> {rotulo_arquivo}")
+                            outros_ui.append(f"#{i} · **Erro ao ler PDF** — {rotulo_arquivo}")
                     elif not apenas_sim:
                         linhas_resumo.append(f"{i}° - Não -> {rotulo_arquivo}")
+                        outros_ui.append(f"#{i} · Não encontrado — {rotulo_arquivo}")
 
                     try:
                         os.remove(caminho_pdf)
@@ -215,9 +234,15 @@ if iniciar_busca:
                         zip_bytes = zf.read()
 
                 st.session_state.resultado_busca = {
+                    "termo_titulo": termo_titulo,
                     "total": total,
                     "total_sim": total_sim,
+                    "total_forte": total_forte,
+                    "total_parcial": total_parcial,
                     "total_sem_texto": total_sem_texto,
+                    "total_erro": total_erro,
+                    "ocorrencias_ui": ocorrencias_ui,
+                    "outros_ui": outros_ui,
                     "relatorio": relatorio_str,
                     "zip_bytes": zip_bytes,
                     "termos_fortes": termos_fortes,
@@ -230,27 +255,62 @@ if iniciar_busca:
 
 res = st.session_state.resultado_busca
 if res is not None:
+    st.divider()
+    st.subheader(f"Resultados para: {res['termo_titulo']}")
+
+    m1, m2, m3, m4 = st.columns(4)
+    m1.metric("Analisados", res["total"])
+    m2.metric("Encontrados", res["total_sim"])
+    m3.metric("Fortes", res["total_forte"])
+    m4.metric("Parciais", res["total_parcial"])
+
+    if res["total_sem_texto"] > 0:
+        st.info(f"{res['total_sem_texto']} PDF(s) não possuíam texto selecionável (podem ser imagens digitalizadas).")
+
+    if res["ocorrencias_ui"]:
+        st.markdown("### Arquivos com ocorrência")
+        for item in res["ocorrencias_ui"]:
+            with st.container(border=True):
+                topo_esq, topo_dir = st.columns([3, 1])
+                with topo_esq:
+                    st.markdown(f"**#{item['indice']} · `{item['arquivo']}`**")
+                with topo_dir:
+                    if item["tipo"] == "Forte":
+                        st.markdown("🟢 **Forte**")
+                    else:
+                        st.markdown("🟡 **Parcial (conferir)**")
+
+                st.caption(f"Páginas: **{item['paginas']}**")
+                if item["trecho"]:
+                    st.markdown(f"> {item['trecho']}")
+    else:
+        st.warning("Nenhuma ocorrência encontrada nos arquivos analisados.")
+
+    if res["outros_ui"]:
+        with st.expander(f"Outros arquivos listados ({len(res['outros_ui'])})"):
+            for linha in res["outros_ui"]:
+                st.markdown(f"- {linha}")
+
     with st.expander("Ver filtros gerados automaticamente"):
         st.write("**Termos fortes:**", res["termos_fortes"])
         st.write("**Combinações na mesma página:**", res["pares_parciais"])
 
-    st.success(f"Concluído! {res['total_sim']} ocorrência(s) em {res['total']} arquivo(s).")
-    if res["total_sem_texto"] > 0:
-        st.info(f"{res['total_sem_texto']} PDF(s) não possuíam texto selecionável (podem ser imagens digitalizadas).")
-
-    st.text_area("Resultado", res["relatorio"], height=280)
-
-    st.download_button(
-        "Baixar resumo (.txt)",
-        data=res["relatorio"].encode("utf-8"),
-        file_name="resumo_limpo.txt",
-        mime="text/plain",
-    )
-
-    if res["zip_bytes"] is not None:
+    st.markdown("### Exportar")
+    c_txt, c_zip = st.columns(2)
+    with c_txt:
         st.download_button(
-            "Baixar PDFs encontrados (.zip)",
-            data=res["zip_bytes"],
-            file_name="pdfs_encontrados.zip",
-            mime="application/zip",
+            "Baixar resumo (.txt)",
+            data=res["relatorio"].encode("utf-8"),
+            file_name="resumo_limpo.txt",
+            mime="text/plain",
+            use_container_width=True,
         )
+    with c_zip:
+        if res["zip_bytes"] is not None:
+            st.download_button(
+                "Baixar PDFs encontrados (.zip)",
+                data=res["zip_bytes"],
+                file_name="pdfs_encontrados.zip",
+                mime="application/zip",
+                use_container_width=True,
+            )
