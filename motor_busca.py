@@ -10,7 +10,6 @@ CONECTORES = {"da", "de", "do", "dos", "das", "e"}
 
 def normalizar(texto: str) -> str:
     """Junta hífens de quebra de linha, remove acentos, padroniza espaços e passa para minúsculas."""
-    # Junta palavras partidas por hífen no fim da linha (ex.: "car-\nvalho" -> "carvalho")
     texto_sem_hifen = re.sub(r"(\w+)-\s*\n\s*(\w+)", r"\1\2", texto)
     sem_acento = unicodedata.normalize("NFKD", texto_sem_hifen)
     sem_acento = "".join(c for c in sem_acento if not unicodedata.combining(c))
@@ -20,6 +19,19 @@ def normalizar(texto: str) -> str:
 def contem_palavra(texto_limpo: str, palavra: str) -> bool:
     """Verifica se a palavra inteira aparece no texto."""
     return re.search(rf"\b{re.escape(palavra)}\b", texto_limpo) is not None
+
+
+def _extrair_trecho(texto_limpo: str, anchor: str, raio: int = 45) -> str:
+    """Retorna um trecho curto em volta do termo encontrado para facilitar a conferência."""
+    idx = texto_limpo.find(anchor)
+    if idx == -1:
+        return ""
+    inicio = max(0, idx - raio)
+    fim = min(len(texto_limpo), idx + len(anchor) + raio)
+    trecho = texto_limpo[inicio:fim].strip()
+    prefixo = "..." if inicio > 0 else ""
+    sufixo = "..." if fim < len(texto_limpo) else ""
+    return f"{prefixo}{trecho}{sufixo}"
 
 
 def gerar_filtros_de_nome(nome_digitado: str, extras_texto: str = ""):
@@ -70,26 +82,27 @@ def listar_pdfs(pasta: str) -> list[str]:
     return caminhos
 
 
-def classificar_pdf(
+def analisar_pdf(
     caminho: str,
     termos_fortes_norm: list[str],
     pares_norm: list[tuple[str, str]],
-) -> str:
+) -> dict:
     """
-    Retorna:
-      - 'Forte' se encontrar termo forte
-      - 'Parcial' se encontrar combinação de palavras na mesma página
-      - 'SemTexto' se o PDF não tiver texto selecionável (ex.: imagem/scan)
-      - 'ErroLeitura' se falhar ao abrir/ler o PDF
-      - 'Nao' se leu texto mas não encontrou correspondência
+    Analisa o PDF página por página e retorna um dicionário com:
+      - status: 'Forte', 'Parcial', 'SemTexto', 'ErroLeitura' ou 'Nao'
+      - paginas: lista de números de página (1-based) onde houve match
+      - trecho: exemplo curto do contexto encontrado
     """
-    achou_parcial = False
+    paginas_forte = []
+    paginas_parcial = []
+    trecho_forte = ""
+    trecho_parcial = ""
     teve_texto = False
     leitor = None
 
     try:
         leitor = PdfReader(caminho)
-        for pagina in leitor.pages:
+        for num_pag, pagina in enumerate(leitor.pages, start=1):
             texto_bruto = pagina.extract_text() or ""
             texto_limpo = normalizar(texto_bruto)
             if not texto_limpo:
@@ -97,25 +110,43 @@ def classificar_pdf(
 
             teve_texto = True
 
-            if any(termo in texto_limpo for termo in termos_fortes_norm):
-                return "Forte"
+            termo_achado = next((t for t in termos_fortes_norm if t in texto_limpo), None)
+            if termo_achado:
+                paginas_forte.append(num_pag)
+                if not trecho_forte:
+                    trecho_forte = _extrair_trecho(texto_limpo, termo_achado)
+                continue
 
-            if not achou_parcial and any(
-                contem_palavra(texto_limpo, p1) and contem_palavra(texto_limpo, p2)
-                for p1, p2 in pares_norm
-            ):
-                achou_parcial = True
+            par_achado = next(
+                ((p1, p2) for p1, p2 in pares_norm if contem_palavra(texto_limpo, p1) and contem_palavra(texto_limpo, p2)),
+                None,
+            )
+            if par_achado:
+                paginas_parcial.append(num_pag)
+                if not trecho_parcial:
+                    trecho_parcial = _extrair_trecho(texto_limpo, par_achado[0])
     except Exception:
-        return "ErroLeitura"
+        return {"status": "ErroLeitura", "paginas": [], "trecho": ""}
     finally:
         leitor = None
         gc.collect()
 
-    if achou_parcial:
-        return "Parcial"
+    if paginas_forte:
+        return {"status": "Forte", "paginas": paginas_forte, "trecho": trecho_forte}
+    if paginas_parcial:
+        return {"status": "Parcial", "paginas": paginas_parcial, "trecho": trecho_parcial}
     if not teve_texto:
-        return "SemTexto"
-    return "Nao"
+        return {"status": "SemTexto", "paginas": [], "trecho": ""}
+    return {"status": "Nao", "paginas": [], "trecho": ""}
+
+
+def classificar_pdf(
+    caminho: str,
+    termos_fortes_norm: list[str],
+    pares_norm: list[tuple[str, str]],
+) -> str:
+    """Mantém compatibilidade devolvendo apenas o status em string."""
+    return analisar_pdf(caminho, termos_fortes_norm, pares_norm)["status"]
 
 
 def copiar_pdf(
